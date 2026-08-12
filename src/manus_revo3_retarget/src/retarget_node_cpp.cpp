@@ -14,8 +14,11 @@
 
 #include "ament_index_cpp/get_package_share_directory.hpp"
 #include "ament_index_cpp/get_package_prefix.hpp"
+#include "manus_revo3_retarget/canonical_hand_adapter.hpp"
+#include "manus_revo3_retarget/canonical_watchdog.hpp"
 #include "manus_ros2_msgs/msg/manus_glove.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "revo3_retarget_msgs/msg/canonical_hand_state.hpp"
 #include "revo3_mit_controller_msgs/msg/revo3_mit_command.hpp"
 
 #include <dlfcn.h>
@@ -28,7 +31,22 @@ namespace manus_revo3_retarget
 {
 
 using ManusGlove = manus_ros2_msgs::msg::ManusGlove;
+using CanonicalHandState = revo3_retarget_msgs::msg::CanonicalHandState;
 using Revo3MITCommand = revo3_mit_controller_msgs::msg::Revo3MITCommand;
+
+std::string normalized_hand_side(std::string side)
+{
+  for (auto & ch : side) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (side == "l") {
+    return "left";
+  }
+  if (side == "r") {
+    return "right";
+  }
+  return side;
+}
 
 class ThumbPlugin
 {
@@ -136,6 +154,8 @@ struct SideState
   rclcpp::Time last_target_time;
   bool has_segment{false};
   bool has_last_target{false};
+  bool safe_open_active{false};
+  CanonicalWatchdog canonical_watchdog;
   FourFingerRetarget four_finger;
   SpreadRetarget spread;
   std::unique_ptr<ThumbPlugin> thumb;
@@ -151,13 +171,22 @@ public:
     use_revo3_namespace_ = bool_param("use_revo3_namespace", true);
     command_topic_suffix_ = string_param("command_topic_suffix", "joint_forward_mit_controller/commands");
     target_topic_suffix_ = string_param("retarget_target_topic_suffix", "joint_forward_mit_controller/retarget_targets");
+    input_mode_ = normalized_hand_side(string_param("input_mode", "manus"));
+    canonical_input_topic_ = string_param("canonical_input_topic", "/revo3_retarget/canonical_hand_state");
+    canonical_source_ = string_param("canonical_source", "mediapipe");
     mit_command_publish_hz_ = double_param("mit_command_publish_hz", 200.0);
     mit_velocity_feedforward_enabled_ = bool_param("mit_velocity_feedforward_enabled", true);
     mit_default_kp_ = double_param("mit_default_kp", 0.4);
     mit_default_kd_ = double_param("mit_default_kd", 0.05);
+    canonical_stale_safe_open_enabled_ = bool_param("canonical_stale_safe_open_enabled", true);
+    canonical_stale_safe_open_duration_s_ = double_param("canonical_stale_safe_open_duration_s", 1.0);
+    canonical_watchdog_timeout_s_ = double_param("canonical_watchdog_timeout_s", 0.25);
 
     if (hand_mode_ != "left" && hand_mode_ != "right" && hand_mode_ != "both") {
       throw std::runtime_error("hand_mode must be left, right, or both");
+    }
+    if (input_mode_ != "manus" && input_mode_ != "canonical") {
+      throw std::runtime_error("input_mode must be manus or canonical");
     }
 
     if (hand_mode_ == "left" || hand_mode_ == "both") {
@@ -171,14 +200,16 @@ public:
       "/manus_glove_0", 10, [this](ManusGlove::SharedPtr msg) { on_glove(*msg); });
     sub_1_ = create_subscription<ManusGlove>(
       "/manus_glove_1", 10, [this](ManusGlove::SharedPtr msg) { on_glove(*msg); });
+    canonical_sub_ = create_subscription<CanonicalHandState>(
+      canonical_input_topic_, 10, [this](CanonicalHandState::SharedPtr msg) { on_canonical(*msg); });
 
     const double period_s = 1.0 / std::max(1.0, mit_command_publish_hz_);
     timer_ = create_wall_timer(
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(period_s)),
       [this]() { publish_latest(); });
 
-    RCLCPP_INFO(get_logger(), "C++ retarget node ready hand_mode=%s command_hz=%.1f", hand_mode_.c_str(),
-      mit_command_publish_hz_);
+    RCLCPP_INFO(get_logger(), "C++ retarget node ready hand_mode=%s input_mode=%s command_hz=%.1f",
+      hand_mode_.c_str(), input_mode_.c_str(), mit_command_publish_hz_);
   }
 
 private:
@@ -272,17 +303,62 @@ private:
 
   void on_glove(const ManusGlove & msg)
   {
-    std::string side = msg.side;
-    for (auto & ch : side) {
-      ch = static_cast<char>(std::tolower(ch));
+    if (input_mode_ != "manus") {
+      return;
+    }
+    const std::string side = normalized_hand_side(msg.side);
+    if (side != "left" && side != "right") {
+      RCLCPP_WARN(get_logger(), "rejecting MANUS frame with invalid side=%s", msg.side.c_str());
+      return;
+    }
+    CanonicalHandState canonical = manus_to_canonical(msg, load_thumb_config(side));
+    canonical.header.stamp = now();
+    if (!canonical.valid) {
+      RCLCPP_WARN(get_logger(), "rejecting invalid MANUS frame side=%s", msg.side.c_str());
+      clear_side_target(side);
+      return;
+    }
+    retarget_from_canonical(canonical);
+  }
+
+  void on_canonical(const CanonicalHandState & msg)
+  {
+    if (input_mode_ != "canonical") {
+      return;
+    }
+    if (!canonical_source_.empty() && msg.source != canonical_source_) {
+      RCLCPP_WARN(get_logger(), "rejecting canonical frame from unexpected source=%s", msg.source.c_str());
+      return;
+    }
+    if (msg.stale) {
+      const std::string side = normalized_hand_side(msg.side);
+      if (side != "left" && side != "right") {
+        RCLCPP_WARN(get_logger(), "rejecting stale canonical frame with invalid side=%s", msg.side.c_str());
+        return;
+      }
+      begin_canonical_safe_open(side);
+      return;
+    }
+    retarget_from_canonical(msg);
+  }
+
+  void retarget_from_canonical(const CanonicalHandState & msg)
+  {
+    RetargetInput input;
+    std::string input_error;
+    if (!canonical_to_retarget_input(msg, &input, &input_error)) {
+      RCLCPP_WARN(get_logger(), "rejecting canonical frame source=%s: %s", msg.source.c_str(), input_error.c_str());
+      clear_side_target(normalized_hand_side(msg.side));
+      return;
     }
 
     std::shared_ptr<SideState> state;
-    if ((side == "left" || side == "l") && left_) {
+    if (input.side == "left" && left_) {
       state = left_;
-    } else if ((side == "right" || side == "r") && right_) {
+    } else if (input.side == "right" && right_) {
       state = right_;
     } else {
+      RCLCPP_WARN(get_logger(), "rejecting canonical frame for disabled side=%s", input.side.c_str());
       return;
     }
 
@@ -290,29 +366,12 @@ private:
     state->spread.set_config(load_spread_config(state->side));
     state->thumb->set_config(load_thumb_config(state->side));
 
-    Ergonomics ergonomics;
-    ergonomics.reserve(msg.ergonomics.size());
-    for (const auto & item : msg.ergonomics) {
-      ergonomics[item.type] = static_cast<double>(item.value);
-    }
-
-    ManusKeypoints keypoints;
-    for (const auto & raw_node : msg.raw_nodes) {
-      const int node_id = raw_node.node_id;
-      if (node_id < 0 || node_id >= static_cast<int>(keypoints.size())) {
-        continue;
-      }
-      const auto & pos = raw_node.pose.position;
-      keypoints[static_cast<std::size_t>(node_id)] = Eigen::Vector3d(
-        static_cast<double>(pos.x), static_cast<double>(pos.y), static_cast<double>(pos.z));
-    }
-
     JointArray q{};
     q.fill(0.0);
-    state->four_finger.apply(ergonomics, q);
-    state->spread.apply(ergonomics, q);
+    state->four_finger.apply(input.ergonomics, q);
+    state->spread.apply(input.ergonomics, q);
     state->thumb->set_config(load_thumb_config(state->side));
-    state->thumb->apply(ergonomics, keypoints, q);
+    state->thumb->apply(input.ergonomics, input.keypoints, q);
 
     Revo3MITCommand out;
     out.header.stamp = now();
@@ -328,6 +387,13 @@ private:
     out.kp = mit_gains_for_joints(state->names, "kp", mit_default_kp_);
     out.kd = mit_gains_for_joints(state->names, "kd", mit_default_kd_);
 
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->safe_open_active = false;
+      if (input_mode_ == "canonical") {
+        state->canonical_watchdog.mark_valid(CanonicalWatchdog::Clock::now());
+      }
+    }
     update_interpolation_target(state, out);
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -336,6 +402,80 @@ private:
       }
     }
     state->target_pub->publish(out);
+  }
+
+  void clear_side_target(const std::string & side)
+  {
+    std::shared_ptr<SideState> state;
+    if (side == "left") {
+      state = left_;
+    } else if (side == "right") {
+      state = right_;
+    }
+    if (!state) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->latest_target.reset();
+    state->start_position.clear();
+    state->target_position.clear();
+    state->target_velocity.clear();
+    state->has_segment = false;
+    state->has_last_target = false;
+    state->safe_open_active = false;
+    state->canonical_watchdog.reset();
+  }
+
+  void begin_canonical_safe_open(const std::string & side)
+  {
+    std::shared_ptr<SideState> state;
+    if (side == "left") {
+      state = left_;
+    } else if (side == "right") {
+      state = right_;
+    }
+    if (!state) {
+      return;
+    }
+    if (!canonical_stale_safe_open_enabled_) {
+      clear_side_target(side);
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->safe_open_active) {
+        return;
+      }
+      state->safe_open_active = true;
+    }
+
+    Revo3MITCommand out;
+    out.header.stamp = now();
+    out.joint_names = state->names;
+    out.position.assign(state->names.size(), 0.0);
+    apply_output_calibration(side, state->names, out.position);
+    out.velocity.assign(state->names.size(), 0.0);
+    out.effort.assign(state->names.size(), 0.0);
+    mit_velocity_feedforward_enabled_ = bool_param(
+      "mit_velocity_feedforward_enabled", mit_velocity_feedforward_enabled_);
+    mit_default_kp_ = double_param("mit_default_kp", mit_default_kp_);
+    mit_default_kd_ = double_param("mit_default_kd", mit_default_kd_);
+    out.kp = mit_gains_for_joints(state->names, "kp", mit_default_kp_);
+    out.kd = mit_gains_for_joints(state->names, "kd", mit_default_kd_);
+
+    const double duration_s = std::max(canonical_stale_safe_open_duration_s_, min_duration_s());
+    update_interpolation_target(state, out, duration_s);
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->latest_target) {
+        out = *state->latest_target;
+      }
+    }
+    state->target_pub->publish(out);
+    RCLCPP_WARN(
+      get_logger(), "canonical source stale for side=%s; returning to safe-open over %.3fs",
+      side.c_str(), duration_s);
   }
 
   void publish_latest()
@@ -349,6 +489,9 @@ private:
     if (!state) {
       return;
     }
+    if (canonical_watchdog_expired(state)) {
+      begin_canonical_safe_open(state->side);
+    }
     std::optional<Revo3MITCommand> msg;
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -360,9 +503,22 @@ private:
     state->command_pub->publish(*msg);
   }
 
+  bool canonical_watchdog_expired(const std::shared_ptr<SideState> & state) const
+  {
+    if (input_mode_ != "canonical" || !canonical_stale_safe_open_enabled_ ||
+      canonical_watchdog_timeout_s_ <= 0.0)
+    {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return !state->safe_open_active &&
+      state->canonical_watchdog.expired(CanonicalWatchdog::Clock::now(), canonical_watchdog_timeout_s_);
+  }
+
   void update_interpolation_target(
     const std::shared_ptr<SideState> & state,
-    Revo3MITCommand & target)
+    Revo3MITCommand & target,
+    double requested_duration_s = 0.0)
   {
     const rclcpp::Time target_time(target.header.stamp);
     std::lock_guard<std::mutex> lock(state->mutex);
@@ -377,7 +533,9 @@ private:
 
     double duration_s = default_interpolation_duration_s();
     std::vector<double> target_velocity(target.position.size(), 0.0);
-    if (state->has_last_target) {
+    if (std::isfinite(requested_duration_s) && requested_duration_s > min_duration_s()) {
+      duration_s = requested_duration_s;
+    } else if (state->has_last_target) {
       const double interval_s = (target_time - state->last_target_time).seconds();
       if (std::isfinite(interval_s) && interval_s > min_duration_s()) {
         duration_s = interval_s;
@@ -579,14 +737,21 @@ private:
   bool use_revo3_namespace_{true};
   std::string command_topic_suffix_;
   std::string target_topic_suffix_;
+  std::string input_mode_;
+  std::string canonical_input_topic_;
+  std::string canonical_source_;
   double mit_command_publish_hz_{200.0};
   bool mit_velocity_feedforward_enabled_{true};
   double mit_default_kp_{0.4};
   double mit_default_kd_{0.05};
+  bool canonical_stale_safe_open_enabled_{true};
+  double canonical_stale_safe_open_duration_s_{1.0};
+  double canonical_watchdog_timeout_s_{0.25};
   std::shared_ptr<SideState> left_;
   std::shared_ptr<SideState> right_;
   rclcpp::Subscription<ManusGlove>::SharedPtr sub_0_;
   rclcpp::Subscription<ManusGlove>::SharedPtr sub_1_;
+  rclcpp::Subscription<CanonicalHandState>::SharedPtr canonical_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 

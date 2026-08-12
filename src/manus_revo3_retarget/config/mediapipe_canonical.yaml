@@ -1,0 +1,12 @@
+---
+manus_revo3_retarget:
+  ros__parameters:
+    # This file is loaded after control.yaml and the three official retarget
+    # calibration files by pipeline_launch.py.  It selects the Phase 3 input
+    # without replacing those calibrated output parameters.
+    input_mode: canonical
+    canonical_input_topic: /revo3_retarget/canonical_hand_state
+    canonical_source: mediapipe
+    canonical_stale_safe_open_enabled: true
+    canonical_stale_safe_open_duration_s: 1.0
+    canonical_watchdog_timeout_s: 0.25

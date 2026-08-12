@@ -55,7 +55,6 @@ public:
 private:
   struct Impl;
 
-  Eigen::Vector3d transform_manus_xyz(const Eigen::Vector3d & xyz) const;
   Eigen::Vector3d apply_reach_scale(const Eigen::Vector3d & thumb, const Eigen::Vector3d & center) const;
   void posture_target(const Ergonomics & ergonomics, Eigen::VectorXd & target, Eigen::VectorXd & weights) const;
   void solve_ik(

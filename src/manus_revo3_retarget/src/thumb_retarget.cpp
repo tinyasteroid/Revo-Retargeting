@@ -148,7 +148,7 @@ void ThumbRetarget::apply(const Ergonomics & ergonomics, const ManusKeypoints & 
     if (!raw) {
       continue;
     }
-    four_targets.push_back(transform_manus_xyz(*raw));
+    four_targets.push_back(*raw);
   }
   if (four_targets.size() != kFourFingerTipNodes.size()) {
     apply_output_calibration(q);
@@ -161,7 +161,7 @@ void ThumbRetarget::apply(const Ergonomics & ergonomics, const ManusKeypoints & 
   }
   center /= static_cast<double>(four_targets.size());
 
-  Eigen::Vector3d thumb_target = apply_reach_scale(transform_manus_xyz(*thumb_raw), center);
+  Eigen::Vector3d thumb_target = apply_reach_scale(*thumb_raw, center);
   if (filtered_thumb_target_) {
     filtered_thumb_target_ = config_.ema_prev * (*filtered_thumb_target_) + config_.ema_cur * thumb_target;
   } else {
@@ -170,11 +170,11 @@ void ThumbRetarget::apply(const Ergonomics & ergonomics, const ManusKeypoints & 
 
   std::optional<Eigen::Vector3d> dip_target;
   if (keypoints[static_cast<std::size_t>(kThumbDipNode)]) {
-    dip_target = apply_reach_scale(transform_manus_xyz(*keypoints[static_cast<std::size_t>(kThumbDipNode)]), center);
+    dip_target = apply_reach_scale(*keypoints[static_cast<std::size_t>(kThumbDipNode)], center);
   }
   std::optional<Eigen::Vector3d> pip_target;
   if (keypoints[static_cast<std::size_t>(kThumbPipNode)]) {
-    pip_target = apply_reach_scale(transform_manus_xyz(*keypoints[static_cast<std::size_t>(kThumbPipNode)]), center);
+    pip_target = apply_reach_scale(*keypoints[static_cast<std::size_t>(kThumbPipNode)], center);
   }
 
   solve_ik(
@@ -183,18 +183,6 @@ void ThumbRetarget::apply(const Ergonomics & ergonomics, const ManusKeypoints & 
     pip_target ? std::optional<Eigen::Vector3d>((*pip_target) * config_.ik_position_scale) : std::nullopt,
     ergonomics);
   apply_output_calibration(q);
-}
-
-Eigen::Vector3d ThumbRetarget::transform_manus_xyz(const Eigen::Vector3d & xyz) const
-{
-  const double c = std::cos(config_.manus_z_rotation_rad);
-  const double s = std::sin(config_.manus_z_rotation_rad);
-  const double rot_x = c * xyz.x() - s * xyz.y();
-  const double rot_y = s * xyz.x() + c * xyz.y();
-  return Eigen::Vector3d(
-    rot_x * config_.manus_scale_xz,
-    config_.manus_out_y_sign * rot_y * config_.manus_scale_xz,
-    xyz.z() * config_.manus_scale_xz);
 }
 
 Eigen::Vector3d ThumbRetarget::apply_reach_scale(const Eigen::Vector3d & thumb, const Eigen::Vector3d & center) const

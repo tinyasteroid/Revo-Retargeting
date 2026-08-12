@@ -9,7 +9,9 @@ find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(manus_ros2_msgs REQUIRED)
+find_package(revo3_retarget_msgs REQUIRED)
 find_package(revo3_mit_controller_msgs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(eigen3_cmake_module REQUIRED)
@@ -42,13 +44,29 @@ target_link_libraries(${PROJECT_NAME}_thumb_pinocchio
   pinocchio::pinocchio
 )
 
+add_library(${PROJECT_NAME}_canonical_adapter
+  src/canonical_hand_adapter.cpp
+)
+target_compile_features(${PROJECT_NAME}_canonical_adapter PUBLIC cxx_std_17)
+target_include_directories(${PROJECT_NAME}_canonical_adapter PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:include>"
+)
+target_link_libraries(${PROJECT_NAME}_canonical_adapter Eigen3::Eigen)
+ament_target_dependencies(${PROJECT_NAME}_canonical_adapter
+  geometry_msgs
+  manus_ros2_msgs
+  revo3_retarget_msgs
+)
+
 add_executable(retarget_node src/retarget_node_cpp.cpp)
 target_compile_features(retarget_node PUBLIC cxx_std_17)
-target_link_libraries(retarget_node ${PROJECT_NAME}_algorithms ${CMAKE_DL_LIBS})
+target_link_libraries(retarget_node ${PROJECT_NAME}_algorithms ${PROJECT_NAME}_canonical_adapter ${CMAKE_DL_LIBS})
 ament_target_dependencies(retarget_node
   rclcpp
   std_msgs
   manus_ros2_msgs
+  revo3_retarget_msgs
   revo3_mit_controller_msgs
   ament_index_cpp
 )
@@ -58,6 +76,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(TARGETS
   ${PROJECT_NAME}_algorithms
   ${PROJECT_NAME}_thumb_pinocchio
+  ${PROJECT_NAME}_canonical_adapter
   retarget_node
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
@@ -114,5 +133,21 @@ install(PROGRAMS manus_revo3_retarget/retarget_tuning_panel.py
 install(FILES package.xml README.md
   DESTINATION share/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_canonical_hand_adapter test/test_canonical_hand_adapter.cpp)
+  if(TARGET test_canonical_hand_adapter)
+    target_link_libraries(test_canonical_hand_adapter ${PROJECT_NAME}_canonical_adapter)
+    ament_target_dependencies(test_canonical_hand_adapter
+      manus_ros2_msgs
+      revo3_retarget_msgs
+    )
+  endif()
+  ament_add_gtest(test_canonical_watchdog test/test_canonical_watchdog.cpp)
+  if(TARGET test_canonical_watchdog)
+    target_include_directories(test_canonical_watchdog PRIVATE include)
+  endif()
+endif()
 
 ament_package()
