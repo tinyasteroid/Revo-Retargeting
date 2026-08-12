@@ -5,6 +5,15 @@ manus_revo3_retarget:
     use_revo3_namespace: true
     command_topic_suffix: joint_forward_mit_controller/commands
     retarget_target_topic_suffix: joint_forward_mit_controller/retarget_targets
+    # Phase 4 simulation target sidecar.  This remains loopback-only and is
+    # emitted once per calibrated retarget target, never by the 200 Hz MIT timer.
+    sim_target_udp_enabled: true
+    sim_target_udp_host: 127.0.0.1
+    sim_target_udp_port: 19021
+    # Leave empty to hash the effective side, input mode, joint list and final
+    # per-joint output calibration.  Set an audited sha256:<64-lower-hex> value
+    # when a deployment needs an externally managed configuration identity.
+    sim_target_config_hash: ""
     # Exactly one upstream input is active: manus or canonical.
     input_mode: manus
     canonical_input_topic: /revo3_retarget/canonical_hand_state
