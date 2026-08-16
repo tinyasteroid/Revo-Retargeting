@@ -21,8 +21,6 @@
   <depend>Eigen3</depend>
   <depend>pinocchio</depend>
   <build_depend>nlohmann-json3-dev</build_depend>
-  <build_depend>libssl-dev</build_depend>
-  <exec_depend>libssl3</exec_depend>
   <exec_depend>revo3_description</exec_depend>
 
   <exec_depend>rclpy</exec_depend>

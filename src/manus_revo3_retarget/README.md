@@ -1,8 +1,8 @@
 # Manus Revo3 Retarget
 
-This package is the Manus-to-Revo3 retarget layer for the
-`revoarm_hardware/Revoarm_ws` workspace. The runtime retarget node is C++ and
-uses Pinocchio with the URDFs from `revo3_description`.
+This package is the Revo3 retarget layer for MANUS or a canonical hand input.
+The runtime node is C++ and uses Pinocchio with the URDFs from
+`revo3_description`.
 
 ## Runtime Assumptions
 
@@ -10,20 +10,26 @@ uses Pinocchio with the URDFs from `revo3_description`.
   `revo3_driver/launch/revo3_system.launch.py` or
   `revo3_driver/launch/dual_revo3_system.launch.py`.
 - This package publishes `revo3_mit_controller_msgs/msg/Revo3MITCommand`.
-- Retargeting runs directly from the Manus subscription callback. MIT commands
-  are published by a separate timer at `mit_command_publish_hz` (default 200 Hz)
-  using the latest retarget target.
+- `input_mode=manus` keeps the default MANUS subscriptions and behavior.
+- `input_mode=canonical` consumes `CanonicalHandState`; a stale canonical frame
+  clears the current target instead of generating a replacement pose.
+- MIT commands are published by a separate timer at `mit_command_publish_hz`
+  (default 200 Hz) using the latest retarget target.
 - Default command topics:
   - `/revo3_left/joint_forward_mit_controller/commands`
   - `/revo3_right/joint_forward_mit_controller/commands`
 - The thumb IK backend is Pinocchio and uses the shared `revo3_description` URDF.
+- Each calibrated target is also sent to loopback UDP when
+  `sim_target_udp_enabled=true`. The JSON packet contains only
+  `schema_version`, `timestamp_monotonic_ns`, `joint_names`, `position_rad`, and
+  `source` (`manus` or `mediapipe`).
 
 ## Build
 
 ```bash
-cd revoarm_hardware/Revoarm_ws
 source /opt/ros/humble/setup.bash
-colcon build --packages-select manus_ros2 manus_revo3_retarget
+python -m colcon build --symlink-install --packages-select \
+  revo3_retarget_msgs manus_ros2 manus_revo3_retarget
 source install/setup.bash
 ```
 
@@ -32,6 +38,16 @@ source install/setup.bash
 ```bash
 source install/setup.bash
 ros2 launch manus_revo3_retarget pipeline_launch.py hand_mode:=both
+```
+
+For the MediaPipe canonical backend, keep the calibrated retarget configs and
+load the input-mode override last:
+
+```bash
+ros2 launch manus_revo3_retarget pipeline_launch.py \
+  hand_mode:=right \
+  launch_manus_publisher:=false \
+  retarget_config:="$(ros2 pkg prefix manus_revo3_retarget)/share/manus_revo3_retarget/config/mediapipe_canonical.yaml"
 ```
 
 `hand_mode:=both` starts two independent retarget processes:

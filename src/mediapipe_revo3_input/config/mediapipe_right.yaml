@@ -16,11 +16,8 @@ mediapipe_revo3_input:
     min_hand_presence_confidence: 0.55
     min_tracking_confidence: 0.55
     tracking_timeout_ms: 250
-    stale_republish_hz: 2.0
     show_overlay: true
     overlay_window_name: Revo3 MediaPipe right hand
-    record_jsonl_path: ""
-    record_jsonl_overwrite: false
     hand_scale_reference_m: 0.085
     hand_scale_min: 0.60
     hand_scale_max: 1.60

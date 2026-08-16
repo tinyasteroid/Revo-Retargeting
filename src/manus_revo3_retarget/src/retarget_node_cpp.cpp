@@ -6,19 +6,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cmath>
-#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "ament_index_cpp/get_package_share_directory.hpp"
 #include "ament_index_cpp/get_package_prefix.hpp"
 #include "manus_revo3_retarget/canonical_hand_adapter.hpp"
-#include "manus_revo3_retarget/canonical_watchdog.hpp"
 #include "manus_revo3_retarget/revo3_sim_target_v1.hpp"
 #include "manus_ros2_msgs/msg/manus_glove.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -151,8 +147,6 @@ struct SideState
   std::unique_ptr<UdpSimTargetSender> sim_target_sender;
   std::mutex mutex;
   std::optional<Revo3MITCommand> latest_target;
-  std::uint64_t sim_target_sequence{0};
-  std::string latest_source;
   std::vector<double> start_position;
   std::vector<double> target_position;
   std::vector<double> target_velocity;
@@ -161,8 +155,6 @@ struct SideState
   rclcpp::Time last_target_time;
   bool has_segment{false};
   bool has_last_target{false};
-  bool safe_open_active{false};
-  CanonicalWatchdog canonical_watchdog;
   FourFingerRetarget four_finger;
   SpreadRetarget spread;
   std::unique_ptr<ThumbPlugin> thumb;
@@ -185,13 +177,9 @@ public:
     mit_velocity_feedforward_enabled_ = bool_param("mit_velocity_feedforward_enabled", true);
     mit_default_kp_ = double_param("mit_default_kp", 0.4);
     mit_default_kd_ = double_param("mit_default_kd", 0.05);
-    canonical_stale_safe_open_enabled_ = bool_param("canonical_stale_safe_open_enabled", true);
-    canonical_stale_safe_open_duration_s_ = double_param("canonical_stale_safe_open_duration_s", 1.0);
-    canonical_watchdog_timeout_s_ = double_param("canonical_watchdog_timeout_s", 0.25);
     sim_target_udp_enabled_ = bool_param("sim_target_udp_enabled", true);
     sim_target_udp_host_ = string_param("sim_target_udp_host", "127.0.0.1");
     sim_target_udp_port_ = int_param("sim_target_udp_port", 19021);
-    sim_target_config_hash_override_ = string_param("sim_target_config_hash", "");
 
     if (hand_mode_ != "left" && hand_mode_ != "right" && hand_mode_ != "both") {
       throw std::runtime_error("hand_mode must be left, right, or both");
@@ -206,17 +194,6 @@ public:
       throw std::runtime_error(
               "sim_target UDP sidecar is restricted to 127.0.0.1 with a port in [1, 65535]");
     }
-    if (!sim_target_config_hash_override_.empty()) {
-      const std::string supplied_hash = sim_target_config_hash_override_;
-      const bool is_sha256 = supplied_hash.size() == 71 && supplied_hash.rfind("sha256:", 0) == 0 &&
-        std::all_of(supplied_hash.begin() + 7, supplied_hash.end(), [](unsigned char ch) {
-          return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-        });
-      if (!is_sha256) {
-        throw std::runtime_error("sim_target_config_hash must be sha256: followed by 64 lower-case hex characters");
-      }
-    }
-
     if (hand_mode_ == "left" || hand_mode_ == "both") {
       left_ = create_side("left");
     }
@@ -368,7 +345,7 @@ private:
         RCLCPP_WARN(get_logger(), "rejecting stale canonical frame with invalid side=%s", msg.side.c_str());
         return;
       }
-      begin_canonical_safe_open(side);
+      clear_side_target(side);
       return;
     }
     retarget_from_canonical(msg);
@@ -419,17 +396,9 @@ private:
     out.kp = mit_gains_for_joints(state->names, "kp", mit_default_kp_);
     out.kd = mit_gains_for_joints(state->names, "kd", mit_default_kd_);
 
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->safe_open_active = false;
-      state->latest_source = msg.source;
-      if (input_mode_ == "canonical") {
-        state->canonical_watchdog.mark_valid(CanonicalWatchdog::Clock::now());
-      }
-    }
     // Send the calibrated retarget target itself.  The 200 Hz MIT command path
     // below remains independent and may interpolate it later.
-    publish_sim_target(state, out, msg.source, false);
+    publish_sim_target(state, out, msg.source);
     update_interpolation_target(state, out);
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -458,71 +427,6 @@ private:
     state->target_velocity.clear();
     state->has_segment = false;
     state->has_last_target = false;
-    state->safe_open_active = false;
-    state->canonical_watchdog.reset();
-  }
-
-  void begin_canonical_safe_open(const std::string & side)
-  {
-    std::shared_ptr<SideState> state;
-    if (side == "left") {
-      state = left_;
-    } else if (side == "right") {
-      state = right_;
-    }
-    if (!state) {
-      return;
-    }
-    if (!canonical_stale_safe_open_enabled_) {
-      clear_side_target(side);
-      return;
-    }
-
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      if (state->safe_open_active) {
-        return;
-      }
-      state->safe_open_active = true;
-    }
-
-    Revo3MITCommand out;
-    out.header.stamp = now();
-    out.joint_names = state->names;
-    out.position.assign(state->names.size(), 0.0);
-    apply_output_calibration(side, state->names, out.position);
-    out.velocity.assign(state->names.size(), 0.0);
-    out.effort.assign(state->names.size(), 0.0);
-    mit_velocity_feedforward_enabled_ = bool_param(
-      "mit_velocity_feedforward_enabled", mit_velocity_feedforward_enabled_);
-    mit_default_kp_ = double_param("mit_default_kp", mit_default_kp_);
-    mit_default_kd_ = double_param("mit_default_kd", mit_default_kd_);
-    out.kp = mit_gains_for_joints(state->names, "kp", mit_default_kp_);
-    out.kd = mit_gains_for_joints(state->names, "kd", mit_default_kd_);
-
-    std::string stale_source;
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      stale_source = state->latest_source;
-    }
-    if (stale_source.empty()) {
-      stale_source = input_mode_ == "canonical" ? canonical_source_ : "manus";
-    }
-    // This is a calibrated safe-open target, but its stale flag tells the
-    // receiver to stop applying dynamic positions immediately.
-    publish_sim_target(state, out, stale_source, true);
-    const double duration_s = std::max(canonical_stale_safe_open_duration_s_, min_duration_s());
-    update_interpolation_target(state, out, duration_s);
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      if (state->latest_target) {
-        out = *state->latest_target;
-      }
-    }
-    state->target_pub->publish(out);
-    RCLCPP_WARN(
-      get_logger(), "canonical source stale for side=%s; returning to safe-open over %.3fs",
-      side.c_str(), duration_s);
   }
 
   void publish_latest()
@@ -536,9 +440,6 @@ private:
     if (!state) {
       return;
     }
-    if (canonical_watchdog_expired(state)) {
-      begin_canonical_safe_open(state->side);
-    }
     std::optional<Revo3MITCommand> msg;
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -550,99 +451,10 @@ private:
     state->command_pub->publish(*msg);
   }
 
-  bool canonical_watchdog_expired(const std::shared_ptr<SideState> & state) const
-  {
-    if (input_mode_ != "canonical" || !canonical_stale_safe_open_enabled_ ||
-      canonical_watchdog_timeout_s_ <= 0.0)
-    {
-      return false;
-    }
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return !state->safe_open_active &&
-      state->canonical_watchdog.expired(CanonicalWatchdog::Clock::now(), canonical_watchdog_timeout_s_);
-  }
-
-  std::string sim_target_config_hash(const SideState & state)
-  {
-    if (!sim_target_config_hash_override_.empty()) {
-      return sim_target_config_hash_override_;
-    }
-    std::ostringstream canonical_config;
-    canonical_config << std::setprecision(17);
-    canonical_config << "schema_version=1\n"
-                     << "side=" << state.side << '\n'
-                     << "input_mode=" << input_mode_ << '\n'
-                     << "canonical_source=" << canonical_source_ << '\n';
-    const FourFingerConfig four_finger = load_four_finger_config(state.side);
-    canonical_config << "four_finger="
-                     << four_finger.index_angle_scale << ','
-                     << four_finger.four_finger_mcp_scale << ','
-                     << four_finger.middle_ring_dip_scale << ','
-                     << four_finger.pinky_angle_scale << ','
-                     << four_finger.pinky_dip_pip_scale << ','
-                     << four_finger.pinky_mcp_scale << ','
-                     << four_finger.all_finger_angle_scale << '\n';
-    const SpreadConfig spread = load_spread_config(state.side);
-    canonical_config << "spread="
-                     << spread.index_offset_deg << ','
-                     << spread.middle_offset_deg << ','
-                     << spread.ring_offset_deg << ','
-                     << spread.pinky_offset_deg << ','
-                     << spread.index_scale << ','
-                     << spread.middle_scale << ','
-                     << spread.ring_scale << ','
-                     << spread.pinky_scale << ','
-                     << spread.middle_dynamic << ','
-                     << spread.ring_forward_scale << ','
-                     << spread.ring_backward_scale << ','
-                     << spread.finger_spread_sign << '\n';
-    const ThumbConfig thumb = load_thumb_config(state.side);
-    canonical_config << "thumb="
-                     << thumb.joint_offset_deg << ','
-                     << thumb.cmp_offset_deg << ','
-                     << thumb.cmp_scale << ','
-                     << thumb.cmr_offset_deg << ','
-                     << thumb.mcp_offset_deg << ','
-                     << thumb.mcp_scale << ','
-                     << thumb.pip_scale << ','
-                     << thumb.dip_scale << ','
-                     << thumb.spread_sign << ','
-                     << thumb.manus_out_y_sign << ','
-                     << thumb.manus_z_rotation_rad << ','
-                     << thumb.manus_scale_xz << ','
-                     << thumb.reach_scale << ','
-                     << thumb.ik_position_scale << ','
-                     << thumb.pip_ik_scale << ','
-                     << thumb.dip_ik_scale << ','
-                     << thumb.ema_prev << ','
-                     << thumb.ema_cur << ','
-                     << thumb.ik_posture_weight << ','
-                     << thumb.ik_smooth_weight << ','
-                     << thumb.ik_max_iterations << ','
-                     << thumb.ik_max_step_rad << ','
-                     << thumb.ik_max_frame_delta_rad << ','
-                     << thumb.ik_damping << ','
-                     << thumb.ik_step_size << ','
-                     << thumb.ik_tolerance << '\n';
-    const std::string prefix = state.side + "_";
-    for (const auto & name : state.names) {
-      std::string suffix = name;
-      if (suffix.rfind(prefix, 0) == 0) {
-        suffix = suffix.substr(prefix.size());
-      }
-      canonical_config << "joint=" << name
-                       << ",scale=" << double_param("physical_" + state.side + "_" + suffix + "_scale", 1.0)
-                       << ",offset_deg=" << double_param(
-        "physical_" + state.side + "_" + suffix + "_offset_deg", 0.0) << '\n';
-    }
-    return sha256_config_hash(canonical_config.str());
-  }
-
   void publish_sim_target(
     const std::shared_ptr<SideState> & state,
     const Revo3MITCommand & target,
-    const std::string & source,
-    bool stale)
+    const std::string & source)
   {
     if (!sim_target_udp_enabled_ || !state || !state->sim_target_sender) {
       return;
@@ -652,13 +464,6 @@ private:
     packet.joint_names = target.joint_names;
     packet.position_rad = target.position;
     packet.source = source;
-    packet.valid = !stale;
-    packet.stale = stale;
-    packet.config_hash = sim_target_config_hash(*state);
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      packet.sequence = ++state->sim_target_sequence;
-    }
     std::string error;
     if (!state->sim_target_sender->send(packet, &error)) {
       RCLCPP_ERROR(
@@ -896,13 +701,9 @@ private:
   bool mit_velocity_feedforward_enabled_{true};
   double mit_default_kp_{0.4};
   double mit_default_kd_{0.05};
-  bool canonical_stale_safe_open_enabled_{true};
-  double canonical_stale_safe_open_duration_s_{1.0};
-  double canonical_watchdog_timeout_s_{0.25};
   bool sim_target_udp_enabled_{true};
   std::string sim_target_udp_host_{"127.0.0.1"};
   int sim_target_udp_port_{19021};
-  std::string sim_target_config_hash_override_;
   std::shared_ptr<SideState> left_;
   std::shared_ptr<SideState> right_;
   rclcpp::Subscription<ManusGlove>::SharedPtr sub_0_;

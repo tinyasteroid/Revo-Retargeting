@@ -18,7 +18,6 @@ find_package(eigen3_cmake_module REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(pinocchio REQUIRED)
 find_package(nlohmann_json REQUIRED)
-find_package(OpenSSL REQUIRED)
 
 add_library(${PROJECT_NAME}_algorithms
   src/four_finger_retarget.cpp
@@ -70,7 +69,6 @@ target_include_directories(${PROJECT_NAME}_sim_target_v1 PUBLIC
   "$<INSTALL_INTERFACE:include>"
 )
 target_link_libraries(${PROJECT_NAME}_sim_target_v1
-  OpenSSL::Crypto
   nlohmann_json::nlohmann_json
 )
 
@@ -164,10 +162,6 @@ if(BUILD_TESTING)
       manus_ros2_msgs
       revo3_retarget_msgs
     )
-  endif()
-  ament_add_gtest(test_canonical_watchdog test/test_canonical_watchdog.cpp)
-  if(TARGET test_canonical_watchdog)
-    target_include_directories(test_canonical_watchdog PRIVATE include)
   endif()
   ament_add_gtest(test_revo3_sim_target_v1 test/test_revo3_sim_target_v1.cpp)
   if(TARGET test_revo3_sim_target_v1)

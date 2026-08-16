@@ -16,7 +16,6 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 
-from mediapipe_revo3_input.canonical_jsonl import canonical_to_dict
 from mediapipe_revo3_input.hand_geometry import (
     FeatureCalibration,
     FeatureFilter,
@@ -28,37 +27,6 @@ from mediapipe_revo3_input.hand_geometry import (
 from mediapipe_revo3_input.message_builder import build_canonical_message, build_stale_message
 from mediapipe_revo3_input.tracking import TrackingLossPolicy, require_single_hand_count
 from revo3_retarget_msgs.msg import CanonicalHandState
-
-
-class JsonlRecorder:
-    def __init__(self, path: Path, overwrite: bool) -> None:
-        if path.exists() and not overwrite:
-            raise FileExistsError(f"refusing to overwrite recording: {path}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = path.open("w", encoding="utf-8")
-        self._handle.write(json.dumps({
-            "type": "metadata",
-            "schema_version": 1,
-            "source": "mediapipe",
-            "created_unix": time.time(),
-            "raw_world_landmarks": "meters; recorded for debug only",
-        }, ensure_ascii=False, separators=(",", ":")) + "\n")
-        self._handle.flush()
-
-    def write(self, message: CanonicalHandState, timestamp_ns: int, raw_landmarks: np.ndarray | None, label: str) -> None:
-        record: dict[str, object] = {
-            "type": "frame",
-            "label": label,
-            "timestamp_monotonic_ns": int(timestamp_ns),
-            "canonical": canonical_to_dict(message),
-        }
-        if raw_landmarks is not None:
-            record["raw_world_landmarks"] = [[float(value) for value in row] for row in raw_landmarks]
-        self._handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
-        self._handle.flush()
-
-    def close(self) -> None:
-        self._handle.close()
 
 
 class MediapipeRevo3InputNode(Node):
@@ -80,14 +48,10 @@ class MediapipeRevo3InputNode(Node):
             raise ValueError("timestamp_source must be monotonic or camera_msec")
         self.show_overlay = bool(self.declare_parameter("show_overlay", True).value)
         self.overlay_window_name = self._string("overlay_window_name", "Revo3 MediaPipe right hand")
-        self.stale_republish_hz = float(self.declare_parameter("stale_republish_hz", 2.0).value)
-        if not math.isfinite(self.stale_republish_hz) or self.stale_republish_hz < 0.0:
-            raise ValueError("stale_republish_hz must be non-negative")
         timeout_s = float(self.declare_parameter("tracking_timeout_ms", 250).value) / 1000.0
         if not math.isfinite(timeout_s) or timeout_s <= 0.0:
             raise ValueError("tracking_timeout_ms must be positive")
         self.loss_policy = TrackingLossPolicy(timeout_s)
-        self._last_stale_publish_s: float | None = None
         self._last_mediapipe_timestamp_ms = -1
         self._last_status_s = 0.0
         self._last_overlay: tuple[str, float, np.ndarray | None] = ("starting", 0.0, None)
@@ -137,8 +101,6 @@ class MediapipeRevo3InputNode(Node):
 
         self.publisher = self.create_publisher(CanonicalHandState, self.canonical_topic, 10)
         self.status_publisher = self.create_publisher(String, self.status_topic, 10)
-        recording = self._string("record_jsonl_path", "")
-        self.recorder = JsonlRecorder(Path(recording), bool(self.declare_parameter("record_jsonl_overwrite", False).value)) if recording else None
         period_s = 1.0 / max(self.camera_fps, 1.0)
         self.timer = self.create_timer(period_s, self._tick)
         self.get_logger().info(
@@ -227,8 +189,6 @@ class MediapipeRevo3InputNode(Node):
             self.get_clock().now().to_msg(),
         )
         self.publisher.publish(message)
-        if self.recorder is not None:
-            self.recorder.write(message, time.monotonic_ns(), raw, "live")
         self.loss_policy.observe_valid(now_s)
         self._published += 1
         self._last_overlay = ("tracking", confidence, finger)
@@ -238,15 +198,9 @@ class MediapipeRevo3InputNode(Node):
     def _lost(self, now_s: float, reason: str) -> None:
         self._dropped += 1
         action = self.loss_policy.on_loss(now_s)
-        if action == "stale" or (
-            action == "stale_wait" and self.stale_republish_hz > 0.0 and
-            (self._last_stale_publish_s is None or now_s - self._last_stale_publish_s >= 1.0 / self.stale_republish_hz)
-        ):
+        if action == "stale":
             message = build_stale_message(self.expected_side, self.source, self.get_clock().now().to_msg())
             self.publisher.publish(message)
-            if self.recorder is not None:
-                self.recorder.write(message, time.monotonic_ns(), None, reason)
-            self._last_stale_publish_s = now_s
         self._last_overlay = (action, 0.0, None)
         self._publish_status(action, 0.0, reason)
 
@@ -287,8 +241,6 @@ class MediapipeRevo3InputNode(Node):
             rclpy.shutdown()
 
     def destroy_node(self):
-        if getattr(self, "recorder", None) is not None:
-            self.recorder.close()
         if getattr(self, "capture", None) is not None:
             self.capture.release()
         if getattr(self, "landmarker", None) is not None:
