@@ -122,4 +122,33 @@ TEST(CanonicalHandAdapter, RejectsStaleFrame)
   EXPECT_NE(error.find("stale"), std::string::npos);
 }
 
+TEST(CanonicalHandAdapter, RejectsInvalidManusSide)
+{
+  auto glove = valid_glove();
+  glove.side = "centre";
+  EXPECT_FALSE(manus_to_canonical(glove, ThumbConfig{}).valid);
+}
+
+TEST(CanonicalHandAdapter, RejectsMissingManusWristOrFingerTipNode)
+{
+  auto missing_wrist = valid_glove();
+  missing_wrist.raw_nodes.erase(missing_wrist.raw_nodes.begin());
+  EXPECT_FALSE(manus_to_canonical(missing_wrist, ThumbConfig{}).valid);
+
+  auto missing_finger_tip = valid_glove();
+  missing_finger_tip.raw_nodes.pop_back();
+  EXPECT_FALSE(manus_to_canonical(missing_finger_tip, ThumbConfig{}).valid);
+}
+
+TEST(CanonicalHandAdapter, RejectsNonfiniteManusErgonomicsOrLandmark)
+{
+  auto nonfinite_ergonomics = valid_glove();
+  nonfinite_ergonomics.ergonomics.front().value = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_FALSE(manus_to_canonical(nonfinite_ergonomics, ThumbConfig{}).valid);
+
+  auto nonfinite_landmark = valid_glove();
+  nonfinite_landmark.raw_nodes.back().pose.position.x = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(manus_to_canonical(nonfinite_landmark, ThumbConfig{}).valid);
+}
+
 }  // namespace manus_revo3_retarget

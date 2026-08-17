@@ -12,7 +12,7 @@ import rclpy
 from manus_ros2_msgs.msg import ManusGlove
 from rclpy.node import Node
 
-from .manus_glove_io import manus_glove_from_dict
+from manus_revo3_retarget.manus_glove_io import manus_glove_from_dict
 
 VALID_HAND_MODES = {"left", "right", "both"}
 
